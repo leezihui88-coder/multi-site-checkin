@@ -61,7 +61,7 @@ def server():
 # ---------------------------------------------------------------- 畫面元件
 def style():
     st.markdown("""<style>
-.block-container { padding-top: 1.5rem; }
+.block-container { padding-top: 4rem; }  /* 留出 Streamlit 上方固定工具列的高度，避免按鈕被蓋住 */
 .result { font-size: 2.6rem; font-weight: 700; text-align: center; padding: 1.2rem;
           border-radius: 12px; margin: .6rem 0 1rem; }
 .ok   { background:#E2F5E9; color:#00803A; }
@@ -231,9 +231,9 @@ def main():
         pick_site(cfg)
         return
 
-    head, switch = st.columns([5, 1])
+    head, switch = st.columns([5, 1], vertical_alignment="center")
     head.markdown(f"## {cfg['title']}　｜　報到區域：**{site}**")
-    if switch.button("切換區域"):
+    if switch.button("切換區域", width="stretch"):
         del st.query_params["site"]
         st.session_state.pop("msg", None)
         st.rerun()
