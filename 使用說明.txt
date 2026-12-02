@@ -1,0 +1,46 @@
+多區刷卡報到程式　使用說明
+================================
+
+【檔案】
+checkin_web.py      網頁版主程式（放在 VM，4 區用瀏覽器連線）  ← 建議使用
+checkin.py          共用邏輯＋桌面版（網頁版也會用到，不可刪）
+config.ini          設定：活動名稱、截止時間、報到區域、管理密碼、名單路徑
+員工名單.xlsx       正式名單（含個資，不上傳 GitHub；從 GitHub 下載時請複製「員工名單_範例.xlsx」改名後填入）
+員工名單_範例.xlsx  範例名單（4 筆假資料）
+install_vm.ps1      VM 一鍵安裝：裝套件、開防火牆 8501、開機自動啟動
+啟動網頁版.bat      手動啟動網頁版（測試或排查錯誤用）
+啟動報到.bat        桌面版啟動（備案）
+requirements.txt    Python 套件清單
+
+【員工名單格式】
+需有「工號」「姓名」「卡號」三欄，表頭放在前 10 列內即可，.xlsx 或 .csv 皆可。
+卡號開頭的 0 會自動忽略。
+
+【安裝到 VM】
+1. 整個資料夾複製到 VM，例如 D:\checkin
+2. 換上正式員工名單；在 config.ini 設定管理密碼
+3. 安裝 Python 3.12（勾選 Install for all users、Add to PATH）
+4. 以系統管理員開 PowerShell：
+     cd D:\checkin
+     powershell -ExecutionPolicy Bypass -File install_vm.ps1
+5. 依畫面列出的網址，到各區瀏覽器開啟並加入書籤，例如：
+     http://VM的IP:8501/?site=宏匯
+
+【報到規則】
+- 刷卡或輸入工號後按 Enter
+- 同一人重複報到：以最早一筆為準，不重複寫入，畫面顯示先前的報到時間與區域
+- 截止時間（config.ini，預設 2026-12-24 12:00）之後刷卡仍會記錄，但不列入匯出
+
+【匯出】
+任一區網頁下方「管理」→ 輸入管理密碼 → 下載 Excel
+內含：報到名單（姓名、工號、報到區域、報到時間）、各區統計、未報到名單
+
+【報到紀錄位置】
+VM 上：報到資料\報到紀錄\網頁版報到紀錄.csv（程式重開不會遺失）
+
+【更新名單】
+覆蓋 員工名單.xlsx 後，到網頁「管理」按「重新載入員工名單」，已報到紀錄不受影響。
+
+【停止／移除自動啟動】
+Stop-ScheduledTask CheckinStreamlit
+Unregister-ScheduledTask CheckinStreamlit

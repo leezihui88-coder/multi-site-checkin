@@ -1,0 +1,207 @@
+# -*- coding: utf-8 -*-
+"""
+多區刷卡報到 — Streamlit 網頁版
+
+- 一台電腦執行本程式（伺服器），各區報到電腦用瀏覽器開 http://伺服器IP:8501
+- 開網頁先選報到區域；網址會帶 ?site=區域，重新整理或加入書籤都不用重選
+- 所有紀錄集中寫在伺服器的一個 CSV，寫入時加鎖 → 不同區同時刷同一人也只會記一筆
+- 共用邏輯（名單、去重、匯出）沿用 checkin.py
+"""
+import datetime as dt
+import html
+import io
+import os
+import threading
+
+import pandas as pd
+import streamlit as st
+
+import checkin as core
+
+INPUT_LABEL = "刷卡或輸入工號"
+st.set_page_config(page_title="刷卡報到", page_icon="✅", layout="wide")
+
+
+# ---------------------------------------------------------------- 伺服器端共用狀態
+class WebStore:
+    """所有區共用的報到紀錄（記憶體＋CSV），用 lock 確保去重判斷與寫入不會交錯"""
+
+    def __init__(self, path):
+        self.path = path
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        self.lock = threading.Lock()
+        self.records = core.LogStore._read(path)        # 重開程式時從 CSV 還原
+        self.first = core.first_checkins(self.records)  # 工號 → 最早一筆
+
+    def checkin(self, person, site, raw):
+        """回傳 (是否新報到, 該人的最早紀錄)"""
+        with self.lock:
+            if person["工號"] in self.first:
+                return False, self.first[person["工號"]]
+            rec = {"報到時間": dt.datetime.now().strftime(core.TIME_FMT), "工號": person["工號"],
+                   "姓名": person["姓名"], "報到區域": site, "輸入內容": raw, "電腦名稱": "web"}
+            core.LogStore._append(self.path, [rec])  # 先寫檔成功才算數
+            self.records.append(rec)
+            self.first[person["工號"]] = rec
+            return True, rec
+
+
+@st.cache_resource
+def server():
+    """整個 Streamlit 程式只建立一次，所有瀏覽器共用"""
+    cfg = core.load_config()
+    roster = core.Roster(cfg["roster"])
+    store = WebStore(os.path.join(cfg["shared_dir"], "報到紀錄", "網頁版報到紀錄.csv"))
+    return cfg, roster, store
+
+
+# ---------------------------------------------------------------- 畫面元件
+def style():
+    st.markdown("""<style>
+.block-container { padding-top: 1.5rem; }
+.result { font-size: 2.6rem; font-weight: 700; text-align: center; padding: 1.2rem;
+          border-radius: 12px; margin: .6rem 0 1rem; }
+.ok   { background:#E2F5E9; color:#00803A; }
+.warn { background:#FFF1E0; color:#B45309; }
+.err  { background:#FDE7E7; color:#C00000; }
+.idle { background:#F0F2F6; color:#666; }
+div[data-testid="stTextInput"] input { font-size: 2rem; text-align: center; height: 3.4rem; }
+</style>""", unsafe_allow_html=True)
+
+
+def keep_focus_and_beep():
+    """瀏覽器端：游標隨時拉回輸入框（刷卡前不用點滑鼠）、依結果播放提示音"""
+    b = st.session_state.pop("beep", None)
+    sound = ""
+    if b:
+        f1, f2 = (880, 1320) if b[0] == "ok" else (300, 220)
+        # 註解帶時間戳，確保每次內容不同 → iframe 會重新執行
+        sound = f"""
+try {{
+  const C = new (window.AudioContext || window.webkitAudioContext)();
+  [[{f1},0],[{f2},0.12]].forEach(([f,t]) => {{
+    const o = C.createOscillator(), g = C.createGain();
+    o.frequency.value = f; o.connect(g); g.connect(C.destination);
+    g.gain.setValueAtTime(0.2, C.currentTime + t);
+    o.start(C.currentTime + t); o.stop(C.currentTime + t + 0.11);
+  }});
+}} catch (e) {{}}  // {b[1]}"""
+    st.iframe(f"""
+<script>
+const doc = window.parent.document;
+function focusScan() {{
+  const inp = doc.querySelector('input[aria-label="{INPUT_LABEL}"]');
+  const a = doc.activeElement;
+  const typing = a && a.tagName === 'INPUT' && a.type === 'password';
+  if (inp && a !== inp && !typing) inp.focus();
+}}
+focusScan();
+if (!window.__scanTimer) window.__scanTimer = setInterval(focusScan, 600);
+{sound}
+</script>""", height=1)
+
+
+def pick_site(cfg):
+    st.title(cfg["title"])
+    st.subheader("請選擇本台電腦的報到區域")
+    cols = st.columns(len(cfg["sites"]))
+    for c, s in zip(cols, cfg["sites"]):
+        if c.button(s, width="stretch", type="primary"):
+            st.query_params["site"] = s
+            st.rerun()
+
+
+def handle_scan(raw, site, cfg, roster, store):
+    """處理一次刷卡，結果放進 session_state 給畫面顯示"""
+    raw = raw.strip()
+    if not raw:
+        return
+    now = dt.datetime.now()
+    p = roster.lookup(raw)
+    if not p:
+        msg, kind, result = f"查無此卡號／工號：{raw}", "err", "查無資料"
+    else:
+        new, rec = store.checkin(p, site, raw)
+        if not new:
+            result = f"已於 {rec['報到時間'][5:16]} 在「{rec['報到區域']}」報到"
+            msg, kind = f"{p['姓名']}　{result}", "warn"
+        elif now >= cfg["cutoff"]:
+            msg, kind, result = f"{p['姓名']}　已記錄（已過截止時間，不列入匯出）", "warn", "逾時報到"
+        else:
+            msg, kind, result = f"{p['姓名']}　報到成功", "ok", "報到成功"
+    st.session_state["msg"] = (msg, kind)
+    st.session_state["beep"] = ("ok" if kind == "ok" else "ng", now.timestamp())
+    st.session_state.setdefault("history", []).insert(0, {
+        "時間": now.strftime("%H:%M:%S"), "工號": p["工號"] if p else raw,
+        "姓名": p["姓名"] if p else "", "結果": result})
+    del st.session_state["history"][30:]
+
+
+def admin_panel(cfg, roster, store):
+    with st.expander("管理：匯出報到名單 / 重新載入名單"):
+        if cfg["admin_pw"] and st.text_input("管理密碼", type="password") != cfg["admin_pw"]:
+            st.caption("輸入管理密碼後才可匯出")
+            return
+        wb, n = core.build_workbook(store.records, roster, cfg["cutoff"], cfg["sites"])
+        buf = io.BytesIO()
+        wb.save(buf)
+        st.download_button(f"下載報到名單 Excel（截止 {cfg['cutoff']:%m/%d %H:%M} 前，共 {n} 人）",
+                           buf.getvalue(), f"報到名單_{dt.datetime.now():%Y%m%d_%H%M}.xlsx",
+                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        st.caption(f"紀錄檔：{store.path}")
+        if st.button("重新載入員工名單（名單 Excel 更新後按）"):
+            server.clear()  # 重建共用狀態；紀錄會從 CSV 還原，不會遺失
+            st.rerun()
+        if roster.warnings:
+            st.warning("名單提醒：\n\n" + "\n\n".join(roster.warnings))
+
+
+# ---------------------------------------------------------------- 主程式
+def main():
+    try:
+        cfg, roster, store = server()
+    except Exception as e:  # 設定檔或名單有問題
+        st.error(f"啟動失敗：{e}")
+        st.stop()
+    style()
+
+    site = st.query_params.get("site")
+    if site not in cfg["sites"]:
+        pick_site(cfg)
+        return
+
+    head, switch = st.columns([5, 1])
+    head.markdown(f"## {cfg['title']}　｜　報到區域：**{site}**")
+    if switch.button("切換區域"):
+        del st.query_params["site"]
+        st.session_state.pop("msg", None)
+        st.rerun()
+    st.caption(f"截止時間：{cfg['cutoff']:%Y/%m/%d %H:%M}　刷卡或輸入工號後按 Enter")
+
+    with st.form("scan", clear_on_submit=True, border=False):
+        raw = st.text_input(INPUT_LABEL, label_visibility="collapsed", placeholder="請刷卡")
+        if st.form_submit_button("送出"):
+            handle_scan(raw, site, cfg, roster, store)
+
+    msg, kind = st.session_state.get("msg", ("請刷卡", "idle"))
+    st.markdown(f'<div class="result {kind}">{html.escape(msg)}</div>', unsafe_allow_html=True)
+
+    # 統計只算截止前的報到
+    valid = [r for r in store.first.values() if core.parse_time(r["報到時間"]) < cfg["cutoff"]]
+    c1, c2, c3 = st.columns(3)
+    c1.metric(f"{site} 已報到", sum(1 for r in valid if r["報到區域"] == site))
+    c2.metric("全區已報到", len(valid))
+    c3.metric("名單人數", len(roster.people))
+
+    st.markdown("##### 本台最近刷卡")
+    hist = st.session_state.get("history", [])
+    if hist:
+        st.dataframe(pd.DataFrame(hist), hide_index=True, width="stretch")
+    else:
+        st.caption("尚無紀錄")
+
+    admin_panel(cfg, roster, store)
+    keep_focus_and_beep()
+
+
+main()

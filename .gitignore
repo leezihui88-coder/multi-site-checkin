@@ -1,0 +1,10 @@
+# 個資：員工名單、報到紀錄一律不上傳 GitHub（只保留假資料範例）
+*.xlsx
+*.csv
+!員工名單_範例.xlsx
+報到資料/
+本機資料/
+共用資料夾_測試/
+.streamlit/secrets.toml
+__pycache__/
+*.zip
