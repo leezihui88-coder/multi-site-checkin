@@ -120,15 +120,18 @@ class Roster:
                     continue
             raise ValueError("CSV 編碼無法辨識（請存成 UTF-8 或 Big5）")
         wb = load_workbook(path, read_only=True, data_only=True)
-        # 找第一個含「工號」「姓名」表頭的工作表
-        for ws in wb.worksheets:
-            rows = [list(r) for r in ws.iter_rows(values_only=True)]
-            try:
-                Roster._find_header(rows)
-                return rows
-            except ValueError:
-                continue
-        raise ValueError("名單中找不到含「工號」「姓名」表頭的工作表")
+        try:
+            # 找第一個含「工號」「姓名」表頭的工作表
+            for ws in wb.worksheets:
+                rows = [list(r) for r in ws.iter_rows(values_only=True)]
+                try:
+                    Roster._find_header(rows)
+                    return rows
+                except ValueError:
+                    continue
+            raise ValueError("名單中找不到「工號」與「姓名」欄的表頭")
+        finally:
+            wb.close()  # read_only 模式會一直開著檔案，不關的話 Windows 上無法覆蓋名單
 
     # 表頭可接受的名稱（依序比對，表頭「包含」任一個即可，英文不分大小寫）
     HEADER_ALIASES = {

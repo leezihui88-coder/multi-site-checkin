@@ -140,23 +140,77 @@ def handle_scan(raw, site, cfg, roster, store):
     del st.session_state["history"][30:]
 
 
+def get_admin_pw(cfg):
+    """管理密碼：優先用 Streamlit Secrets（雲端，不在 GitHub），其次 config.ini（VM）"""
+    try:
+        pw = str(st.secrets.get("admin_password", "")).strip()
+    except Exception:  # 沒有 secrets 檔
+        pw = ""
+    return pw or cfg["admin_pw"]
+
+
+def upload_roster(cfg):
+    """上傳員工名單：先驗證格式，通過才覆蓋正式名單並重新載入"""
+    up = st.file_uploader("上傳員工名單 Excel（需有工號、姓名、卡號欄）", type=["xlsx"])
+    if not up or not st.button("套用此名單", type="primary"):
+        return
+    tmp = os.path.join(os.path.dirname(cfg["roster"]), "_upload_tmp.xlsx")
+    with open(tmp, "wb") as f:
+        f.write(up.getvalue())
+    try:
+        n = len(core.Roster(tmp).people)
+    except Exception as e:
+        os.remove(tmp)
+        st.error(f"名單格式有誤，未套用：{e}")
+        return
+    os.replace(tmp, cfg["roster"])
+    server.clear()  # 重建共用狀態，改用新名單；已報到紀錄從 CSV 還原
+    st.session_state["admin_msg"] = f"已套用新名單，共 {n} 人"
+    st.rerun()
+
+
+def clear_records(store):
+    """清除報到紀錄（測試結束、正式開始前用）；舊檔改名保留，不直接刪除"""
+    st.markdown("---")
+    ok = st.checkbox("我確定要清除所有報到紀錄（測試結束、正式開始前使用）")
+    if ok and st.button("清除報到紀錄"):
+        with store.lock:
+            if os.path.exists(store.path):
+                os.replace(store.path, store.path.replace(".csv", f"_清除前備份_{dt.datetime.now():%Y%m%d_%H%M%S}.csv"))
+            store.records.clear()
+            store.first.clear()
+        st.session_state["admin_msg"] = "報到紀錄已清除（舊紀錄已另存備份檔）"
+        st.rerun()
+
+
 def admin_panel(cfg, roster, store):
-    with st.expander("管理：匯出報到名單 / 重新載入名單"):
-        if cfg["admin_pw"] and st.text_input("管理密碼", type="password") != cfg["admin_pw"]:
-            st.caption("輸入管理密碼後才可匯出")
+    with st.expander("管理：匯出報到名單 / 上傳名單 / 清除紀錄"):
+        pw = get_admin_pw(cfg)
+        if not pw:
+            st.warning("尚未設定管理密碼，管理功能已鎖定。\n\n"
+                       "Streamlit Cloud：Manage app → Settings → Secrets 填入 `admin_password = \"你的密碼\"`\n\n"
+                       "VM：在 config.ini 的「管理密碼」填入密碼")
             return
+        if st.text_input("管理密碼", type="password") != pw:
+            st.caption("輸入管理密碼後才可使用")
+            return
+        if "admin_msg" in st.session_state:
+            st.success(st.session_state.pop("admin_msg"))
         wb, n = core.build_workbook(store.records, roster, cfg["cutoff"], cfg["sites"])
         buf = io.BytesIO()
         wb.save(buf)
         st.download_button(f"下載報到名單 Excel（截止 {cfg['cutoff']:%m/%d %H:%M} 前，共 {n} 人）",
                            buf.getvalue(), f"報到名單_{dt.datetime.now():%Y%m%d_%H%M}.xlsx",
                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-        st.caption(f"紀錄檔：{store.path}")
-        if st.button("重新載入員工名單（名單 Excel 更新後按）"):
-            server.clear()  # 重建共用狀態；紀錄會從 CSV 還原，不會遺失
-            st.rerun()
+        st.caption(f"目前名單 {len(roster.people)} 人" + ("（測試用範例名單）" if cfg["test_mode"] else ""))
         if roster.warnings:
             st.warning("名單提醒：\n\n" + "\n\n".join(roster.warnings))
+        st.markdown("---")
+        upload_roster(cfg)
+        if st.button("重新載入員工名單（直接替換 VM 上的名單檔後按）"):
+            server.clear()
+            st.rerun()
+        clear_records(store)
 
 
 # ---------------------------------------------------------------- 主程式
@@ -170,7 +224,7 @@ def main():
     if cfg["test_mode"]:
         st.warning("測試模式：找不到正式員工名單，目前使用「員工名單_範例.xlsx」假資料"
                    "（卡號 0012345678～0012345681 或工號 A0001～A0004）。"
-                   "雲端測試環境重啟後報到紀錄會清空。")
+                   "可在頁面下方「管理」上傳正式名單；雲端環境重啟後名單與報到紀錄都會清空，需重新上傳。")
 
     site = st.query_params.get("site")
     if site not in cfg["sites"]:

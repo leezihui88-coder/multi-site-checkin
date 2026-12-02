@@ -38,8 +38,18 @@ requirements.txt    Python 套件清單
 【報到紀錄位置】
 VM 上：報到資料\報到紀錄\網頁版報到紀錄.csv（程式重開不會遺失）
 
+【管理密碼】（必填，未設定時管理功能鎖定）
+VM：config.ini 的「管理密碼」
+Streamlit Cloud：Manage app → Settings → Secrets 填 admin_password = "密碼"
+  （config.ini 在 GitHub 公開，雲端密碼不可填在 config.ini）
+
 【更新名單】
-覆蓋 員工名單.xlsx 後，到網頁「管理」按「重新載入員工名單」，已報到紀錄不受影響。
+方法 1：網頁「管理」→ 上傳員工名單 Excel → 套用（格式不對會擋下，不會覆蓋）
+方法 2：直接覆蓋 VM 上的 員工名單.xlsx，再按「重新載入員工名單」
+已報到紀錄不受影響。Streamlit Cloud 重啟後上傳的名單會消失，需重新上傳。
+
+【測試後清除紀錄】
+「管理」→ 勾選確認 → 清除報到紀錄（舊紀錄另存為「清除前備份」檔，不會直接刪除）
 
 【停止／移除自動啟動】
 Stop-ScheduledTask CheckinStreamlit
