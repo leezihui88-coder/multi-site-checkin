@@ -50,7 +50,10 @@ class WebStore:
 def server():
     """整個 Streamlit 程式只建立一次，所有瀏覽器共用"""
     cfg = core.load_config()
-    roster = core.Roster(cfg["roster"])
+    # 找不到正式名單（例如 Streamlit Cloud，名單不放 GitHub）→ 用假資料範例進入測試模式
+    sample = os.path.join(core.BASE_DIR, "員工名單_範例.xlsx")
+    cfg["test_mode"] = not os.path.exists(cfg["roster"]) and os.path.exists(sample)
+    roster = core.Roster(sample if cfg["test_mode"] else cfg["roster"])
     store = WebStore(os.path.join(cfg["shared_dir"], "報到紀錄", "網頁版報到紀錄.csv"))
     return cfg, roster, store
 
@@ -164,6 +167,10 @@ def main():
         st.error(f"啟動失敗：{e}")
         st.stop()
     style()
+    if cfg["test_mode"]:
+        st.warning("測試模式：找不到正式員工名單，目前使用「員工名單_範例.xlsx」假資料"
+                   "（卡號 0012345678～0012345681 或工號 A0001～A0004）。"
+                   "雲端測試環境重啟後報到紀錄會清空。")
 
     site = st.query_params.get("site")
     if site not in cfg["sites"]:
