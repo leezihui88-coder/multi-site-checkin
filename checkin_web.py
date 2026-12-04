@@ -151,7 +151,7 @@ def get_admin_pw(cfg):
 
 def upload_roster(cfg):
     """上傳員工名單：先驗證格式，通過才覆蓋正式名單並重新載入"""
-    up = st.file_uploader("上傳員工名單 Excel（需有工號、姓名、卡號欄）", type=["xlsx"])
+    up = st.file_uploader("上傳員工名單 Excel（.xlsx 或 .xls，需有工號、姓名、卡號欄）", type=["xlsx", "xls"])
     if not up or not st.button("套用此名單", type="primary"):
         return
     tmp = os.path.join(os.path.dirname(cfg["roster"]), "_upload_tmp.xlsx")

@@ -108,30 +108,43 @@ class Roster:
                     self.by_card[p["卡號"]] = p
 
     @staticmethod
+    def _sheets(path):
+        """依檔案內容（不看副檔名）讀出每個工作表的資料列：.xlsx / 舊版 .xls / CSV"""
+        with open(path, "rb") as f:
+            sig = f.read(8)
+        if sig.startswith(b"\xd0\xcf\x11\xe0"):  # 舊版 Excel 97-2003（.xls）
+            import xlrd  # 只有讀 .xls 才需要
+            wb = xlrd.open_workbook(path)
+            try:
+                return [[sh.row_values(r) for r in range(sh.nrows)] for sh in wb.sheets()]
+            finally:
+                wb.release_resources()
+        if sig.startswith(b"PK"):  # .xlsx
+            wb = load_workbook(path, read_only=True, data_only=True)
+            try:
+                return [[list(r) for r in ws.iter_rows(values_only=True)] for ws in wb.worksheets]
+            finally:
+                wb.close()  # read_only 模式會一直開著檔案，不關的話 Windows 上無法覆蓋名單
+        for enc in ("utf-8-sig", "cp950"):  # 其他視為 CSV
+            try:
+                with open(path, newline="", encoding=enc) as f:
+                    return [list(csv.reader(f))]
+            except UnicodeDecodeError:
+                continue
+        raise ValueError("檔案格式無法辨識（請用 .xlsx、.xls 或 CSV）")
+
+    @staticmethod
     def _read_rows(path):
         if not os.path.exists(path):
             raise FileNotFoundError(f"找不到員工名單：{path}")
-        if path.lower().endswith(".csv"):
-            for enc in ("utf-8-sig", "cp950"):
-                try:
-                    with open(path, newline="", encoding=enc) as f:
-                        return [r for r in csv.reader(f)]
-                except UnicodeDecodeError:
-                    continue
-            raise ValueError("CSV 編碼無法辨識（請存成 UTF-8 或 Big5）")
-        wb = load_workbook(path, read_only=True, data_only=True)
-        try:
-            # 找第一個含「工號」「姓名」表頭的工作表
-            for ws in wb.worksheets:
-                rows = [list(r) for r in ws.iter_rows(values_only=True)]
-                try:
-                    Roster._find_header(rows)
-                    return rows
-                except ValueError:
-                    continue
-            raise ValueError("名單中找不到「工號」與「姓名」欄的表頭")
-        finally:
-            wb.close()  # read_only 模式會一直開著檔案，不關的話 Windows 上無法覆蓋名單
+        # 找第一個含「工號」「姓名」表頭的工作表
+        for rows in Roster._sheets(path):
+            try:
+                Roster._find_header(rows)
+                return rows
+            except ValueError:
+                continue
+        raise ValueError("名單中找不到「工號」與「姓名」欄的表頭")
 
     # 表頭可接受的名稱（依序比對，表頭「包含」任一個即可，英文不分大小寫）
     HEADER_ALIASES = {
