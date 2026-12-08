@@ -26,6 +26,7 @@ import streamlit as st
 import checkin as core
 
 INPUT_LABEL = "刷卡或輸入工號"
+APP_VERSION = "1208-3"  # 用來確認雲端已更新到哪一版
 st.set_page_config(page_title="刷卡報到", page_icon="✅", layout="wide")
 
 
@@ -108,6 +109,15 @@ def secret(key):
         return str(st.secrets.get(key, "")).strip()
     except Exception:  # 沒有 secrets 檔
         return ""
+
+
+def why_no_roster():
+    """測試模式時說明為何沒讀到正式名單，方便排查 Secrets 設定"""
+    token, repo = remote_conn()
+    missing = [k for k, v in (("github_token", token), ("data_repo", repo)) if not v]
+    if missing:
+        return "Streamlit Secrets 沒有讀到 " + "、".join(missing)
+    return f"已連到私人 repo「{repo}」，但裡面沒有員工名單.xlsx"
 
 
 def records_path(cfg):
@@ -457,7 +467,8 @@ def main():
     if cfg["test_mode"]:
         st.warning("測試模式：找不到正式員工名單，目前使用「員工名單_範例.xlsx」假資料"
                    "（卡號 0012345678～0012345681 或工號 A0001～A0004）。"
-                   "可在頁面下方「管理」上傳正式名單。")
+                   "可在頁面下方「管理」上傳正式名單。\n\n"
+                   f"原因：{why_no_roster()}　（程式版本 {APP_VERSION}）")
     rs = remote()
     if rs and not rs.ok:
         st.error("雲端存檔暫時失敗，系統會自動重試；報到可照常進行。若持續出現請通知管理員。")
