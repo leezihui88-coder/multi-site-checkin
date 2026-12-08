@@ -114,13 +114,20 @@ def records_path(cfg):
     return os.path.join(cfg["shared_dir"], "報到紀錄", "網頁版報到紀錄.csv")
 
 
-@st.cache_resource
+def remote_conn():
+    """雲端存檔設定；改 Secrets 時 Streamlit 不會重啟程式，用它當快取鍵，設定一變就重新建立"""
+    return secret("github_token"), secret("data_repo")
+
+
 def remote():
-    """程式啟動時只建立一次：從 repo 取回紀錄與名單，並啟動背景存檔。下載失敗就讓程式啟動失敗，
+    token, repo = remote_conn()
+    return _remote(token, repo) if token and repo else None
+
+
+@st.cache_resource
+def _remote(token, repo):
+    """同一組設定只建立一次：從 repo 取回紀錄與名單，並啟動背景存檔。下載失敗就讓程式啟動失敗，
     避免以空白紀錄開始、之後把雲端舊資料蓋掉"""
-    token, repo = secret("github_token"), secret("data_repo")
-    if not (token and repo):
-        return None
     cfg = core.load_config()
     rs = RemoteStore(token, repo)
     rs.download(rs.RECORDS, records_path(cfg))
@@ -169,8 +176,8 @@ class WebStore:
 
 
 @st.cache_resource
-def server():
-    """整個 Streamlit 程式只建立一次，所有瀏覽器共用"""
+def server(conn):
+    """所有瀏覽器共用；conn（雲端存檔設定）改變時重新建立"""
     rs = remote()  # 先從雲端取回紀錄與名單
     cfg = core.load_config()
     # 找不到正式名單（例如 Streamlit Cloud，名單不放 GitHub）→ 用假資料範例進入測試模式
@@ -442,7 +449,7 @@ def admin_panel(cfg, roster, store):
 # ---------------------------------------------------------------- 主程式
 def main():
     try:
-        cfg, roster, store = server()
+        cfg, roster, store = server(remote_conn())
     except Exception as e:  # 設定檔或名單有問題
         st.error(f"啟動失敗：{e}")
         st.stop()
