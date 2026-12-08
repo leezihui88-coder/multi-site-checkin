@@ -26,7 +26,7 @@ import streamlit as st
 import checkin as core
 
 INPUT_LABEL = "刷卡或輸入工號"
-APP_VERSION = "1208-3"  # 用來確認雲端已更新到哪一版
+APP_VERSION = "1208-4"  # 用來確認雲端已更新到哪一版
 st.set_page_config(page_title="刷卡報到", page_icon="✅", layout="wide")
 
 
@@ -46,6 +46,17 @@ class RemoteStore:
 
     def _url(self, path):
         return f"https://api.github.com/repos/{self.repo}/contents/{urllib.parse.quote(path)}"
+
+    def check_access(self):
+        """金鑰看不到私人 repo 時 GitHub 回 404（不是 401），不先檢查會被誤當成「repo 裡沒有檔案」"""
+        r = requests.get(f"https://api.github.com/repos/{self.repo}", headers=self.h, timeout=30)
+        if r.status_code in (401, 403, 404):
+            raise RuntimeError(
+                f"GitHub 金鑰無法存取私人 repo「{self.repo}」（HTTP {r.status_code}）。"
+                "請到 GitHub → Settings → Developer settings → Fine-grained tokens 編輯這把金鑰："
+                "Repository access 要選到 checkin-data，Permissions 的 Contents 要設 Read and write；"
+                "或確認金鑰沒有過期、Secrets 裡的金鑰完整貼上。")
+        r.raise_for_status()
 
     def download(self, path, local):
         """repo 有此檔就下載覆蓋本機；回傳是否有檔案"""
@@ -140,6 +151,7 @@ def _remote(token, repo):
     避免以空白紀錄開始、之後把雲端舊資料蓋掉"""
     cfg = core.load_config()
     rs = RemoteStore(token, repo)
+    rs.check_access()
     rs.download(rs.RECORDS, records_path(cfg))
     rs.download(rs.ROSTER, cfg["roster"])
     threading.Thread(target=rs.loop, daemon=True).start()
