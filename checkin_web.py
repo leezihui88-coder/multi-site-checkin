@@ -26,7 +26,7 @@ import streamlit as st
 import checkin as core
 
 INPUT_LABEL = "刷卡或輸入工號"
-APP_VERSION = "1208-4"  # 用來確認雲端已更新到哪一版
+APP_VERSION = "1208-5"  # 用來確認雲端已更新到哪一版
 st.set_page_config(page_title="刷卡報到", page_icon="✅", layout="wide")
 
 
@@ -170,6 +170,7 @@ class WebStore:
         self.records = core.LogStore._read(path)        # 重開程式時從 CSV 還原
         self.first = core.first_checkins(self.records)  # 工號 → 最早一筆
         self.seen = {(r["工號"], r["報到區域"]) for r in self.records}  # 已寫過的 (工號, 區域)
+        self.epoch = 0  # 每清除一次 +1，各瀏覽器據此清空「本台最近刷卡」
 
     def _write(self, rec):
         core.LogStore._append(self.path, [rec])  # 先寫檔成功才算數
@@ -427,6 +428,7 @@ def confirm_clear(store, pw):
             store.records.clear()
             store.first.clear()
             store.seen.clear()
+            store.epoch += 1
         store.sync()
         _close_clear()
         st.session_state["admin_msg"] = "報到紀錄已清除（舊紀錄已另存備份檔）"
@@ -484,6 +486,11 @@ def main():
     rs = remote()
     if rs and not rs.ok:
         st.error("雲端存檔暫時失敗，系統會自動重試；報到可照常進行。若持續出現請通知管理員。")
+
+    if st.session_state.get("epoch") != store.epoch:  # 紀錄被清除過 → 本台畫面也清空
+        st.session_state["epoch"] = store.epoch
+        st.session_state.pop("history", None)
+        st.session_state.pop("msg", None)
 
     site = st.query_params.get("site")
     if site not in cfg["sites"]:
