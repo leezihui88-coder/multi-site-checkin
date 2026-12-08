@@ -31,7 +31,6 @@ CONFIG_PATH = os.path.join(BASE_DIR, "config.ini")
 LOG_FIELDS = ["報到時間", "工號", "姓名", "報到區域", "輸入內容", "電腦名稱"]
 TIME_FMT = "%Y-%m-%d %H:%M:%S"
 TW = dt.timezone(dt.timedelta(hours=8))  # 台灣時間（雲端主機多為 UTC，不能用主機時間）
-MANUAL_PREFIX = "新人-"                  # 無工號新人手動登記時的代號開頭
 REFRESH_MS = 15000  # 每 15 秒更新統計並嘗試補同步
 
 
@@ -365,11 +364,10 @@ def build_workbook(records, roster, cutoff, sites):
            for r in first if norm_id(r["工號"]) in dup],
           [14, 14, 14, 22, 40])
 
-    sheet(wb.create_sheet("新人手動登記"), ["姓名", "代號", "報到區域", "報到時間", "備註"],
-          [[r["姓名"], r["工號"], r["報到區域"], r["報到時間"],
-            str(r.get("輸入內容") or "").replace("手動登記", "").lstrip("：")]
+    sheet(wb.create_sheet("新人手動登記"), ["工號", "報到區域", "報到時間"],
+          [[r["工號"], r["報到區域"], r["報到時間"]]
            for r in first if norm_id(r["工號"]) not in roster.by_id],
-          [14, 18, 14, 22, 30])
+          [14, 14, 22])
 
     done = {norm_id(r["工號"]) for r in first}
     sheet(wb.create_sheet("未報到名單"), ["姓名", "工號"],

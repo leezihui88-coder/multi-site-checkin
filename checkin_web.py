@@ -257,11 +257,12 @@ def do_checkin(p, site, raw, cfg, store):
     if closed(cfg):
         return show_result(f"報到已於 {cfg['cutoff']:%m/%d %H:%M} 截止", "err", "已截止", p["工號"], p["姓名"])
     new, rec = store.checkin(p, site, raw)
+    who = p["姓名"] or f"工號 {p['工號']}"  # 新人手動登記沒有姓名
     if new:
-        show_result(f"{p['姓名']}　報到成功", "ok", "報到成功", p["工號"], p["姓名"])
+        show_result(f"{who}　報到成功", "ok", "報到成功", p["工號"], p["姓名"])
     else:
         result = f"已於 {rec['報到時間'][5:16]} 在「{rec['報到區域']}」報到"
-        show_result(f"{p['姓名']}　{result}", "warn", result, p["工號"], p["姓名"])
+        show_result(f"{who}　{result}", "warn", result, p["工號"], p["姓名"])
 
 
 def handle_scan(raw, site, cfg, roster, store):
@@ -271,23 +272,22 @@ def handle_scan(raw, site, cfg, roster, store):
         return
     p = roster.lookup(raw)
     if not p:
-        return show_result(f"查無此卡號／工號：{raw}", "err", "查無資料", raw, "")
+        return show_result(f"查無此卡號／工號：{raw}（新人請用下方「手動登記」）", "err", "查無資料", raw, "")
     do_checkin(p, site, raw, cfg, store)
 
 
-def manual_entry(site, cfg, store):
-    """沒有工號的新人：輸入姓名直接報到（代號為「新人-姓名」，同名重複登記會視為同一人）"""
-    with st.expander("新人（尚無工號）手動登記"):
+def manual_entry(site, cfg, roster, store):
+    """名單上沒有的人（例如新人）：只輸入工號直接報到；工號若其實在名單內，就照名單報到"""
+    with st.expander("新人（名單上沒有）手動登記"):
         with st.form("manual", clear_on_submit=True, border=False):
-            c1, c2, c3 = st.columns([2, 2, 1], vertical_alignment="bottom")
-            name = c1.text_input("姓名").strip()
-            note = c2.text_input("部門／備註（選填）").strip()
-            if c3.form_submit_button("登記報到", width="stretch"):
-                if not name:
-                    st.error("請輸入姓名")
+            c1, c2 = st.columns([3, 1], vertical_alignment="bottom")
+            emp = core.norm_id(c1.text_input("新人工號"))
+            if c2.form_submit_button("登記報到", width="stretch"):
+                if not emp:
+                    st.error("請輸入工號")
                     return
-                p = {"工號": core.norm_id(core.MANUAL_PREFIX + name), "姓名": name}
-                do_checkin(p, site, "手動登記" + (f"：{note}" if note else ""), cfg, store)
+                p = roster.by_id.get(emp) or {"工號": emp, "姓名": ""}  # 已在名單內就以名單為準
+                do_checkin(p, site, "手動登記", cfg, store)
                 st.rerun()
 
 
@@ -473,7 +473,7 @@ def main():
                 handle_scan(raw, site, cfg, roster, store)
         msg, kind = st.session_state.get("msg", ("請刷卡", "idle"))
         st.markdown(f'<div class="result {kind}">{html.escape(msg)}</div>', unsafe_allow_html=True)
-        manual_entry(site, cfg, store)
+        manual_entry(site, cfg, roster, store)
 
     # 統計只算截止前的報到
     valid = [r for r in store.first.values() if core.parse_time(r["報到時間"]) < cfg["cutoff"]]
