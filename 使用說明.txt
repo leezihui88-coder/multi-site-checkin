@@ -45,6 +45,14 @@ requirements.txt    Python 套件清單
 【報到紀錄位置】
 VM 上：報到資料\報到紀錄\網頁版報到紀錄.csv（程式重開不會遺失）
 
+【雲端存檔（Streamlit Cloud 必設）】
+Streamlit Cloud 休眠或重啟時，雲端上的檔案會清空。設定後報到紀錄與名單會自動存到私人 repo
+（leezihui88-coder/checkin-data），每次刷卡後約 15 秒內存檔，重啟時自動取回，不需手動備份。
+Manage app → Settings → Secrets 加入：
+  github_token = "github_pat_..."   （只開放 checkin-data 的 Contents 讀寫權限）
+  data_repo = "leezihui88-coder/checkin-data"
+管理區會顯示「雲端存檔：已存檔 時間」；每次存檔都留在 repo 歷史，可取回任一時間點的版本。
+
 【管理密碼】（必填，未設定時管理功能鎖定）
 VM：config.ini 的「管理密碼」
 Streamlit Cloud：Manage app → Settings → Secrets 填 admin_password = "密碼"

@@ -6,12 +6,19 @@
 - 開網頁先選報到區域；網址會帶 ?site=區域，重新整理或加入書籤都不用重選
 - 所有紀錄集中寫在伺服器的一個 CSV，寫入時加鎖 → 不同區同時刷同一人也只會記一筆
 - 共用邏輯（名單、去重、匯出）沿用 checkin.py
+- 雲端存檔：Secrets 設了 github_token、data_repo 時，報到紀錄與名單自動存到私人 GitHub repo，
+  Streamlit Cloud 休眠／重啟後自動取回（沒設定就只存在本機，適用 VM）
 """
+import base64
 import datetime as dt
 import html
 import io
 import os
 import threading
+import time
+import urllib.parse
+
+import requests
 
 import pandas as pd
 import streamlit as st
@@ -22,12 +29,113 @@ INPUT_LABEL = "刷卡或輸入工號"
 st.set_page_config(page_title="刷卡報到", page_icon="✅", layout="wide")
 
 
+# ---------------------------------------------------------------- 雲端存檔（私人 GitHub repo）
+class RemoteStore:
+    """報到紀錄、員工名單存到私人 GitHub repo；本機檔為主，背景每 15 秒把有變動的紀錄上傳"""
+    RECORDS, ROSTER = "報到紀錄.csv", "員工名單.xlsx"  # repo 內檔名（舊版本都留在 repo 歷史）
+    INTERVAL = 15
+
+    def __init__(self, token, repo):
+        self.repo = repo
+        self.h = {"Authorization": f"Bearer {token}", "X-GitHub-Api-Version": "2022-11-28"}
+        self.sha = {}            # repo 內檔名 → 目前版本 sha（更新檔案時要帶）
+        self.lock = threading.Lock()
+        self.pending = None      # (本機檔, 讀檔用的 lock)：有待上傳的報到紀錄
+        self.ok, self.status = True, "尚無變動"
+
+    def _url(self, path):
+        return f"https://api.github.com/repos/{self.repo}/contents/{urllib.parse.quote(path)}"
+
+    def download(self, path, local):
+        """repo 有此檔就下載覆蓋本機；回傳是否有檔案"""
+        r = requests.get(self._url(path), headers={**self.h, "Accept": "application/vnd.github.object"}, timeout=30)
+        if r.status_code == 404:
+            return False
+        r.raise_for_status()
+        self.sha[path] = r.json()["sha"]
+        raw = requests.get(self._url(path), headers={**self.h, "Accept": "application/vnd.github.raw"}, timeout=120)
+        raw.raise_for_status()
+        os.makedirs(os.path.dirname(local), exist_ok=True)
+        with open(local, "wb") as f:
+            f.write(raw.content)
+        return True
+
+    def upload(self, path, data, msg):
+        for attempt in range(2):
+            body = {"message": msg, "content": base64.b64encode(data).decode()}
+            if path in self.sha:
+                body["sha"] = self.sha[path]
+            r = requests.put(self._url(path), headers=self.h, json=body, timeout=120)
+            if r.status_code in (409, 422) and attempt == 0:  # 版本對不上 → 重抓 sha 再試一次（以本機為準）
+                g = requests.get(self._url(path), headers=self.h, timeout=30)
+                if g.ok:
+                    self.sha[path] = g.json()["sha"]
+                else:
+                    self.sha.pop(path, None)
+                continue
+            r.raise_for_status()
+            self.sha[path] = r.json()["content"]["sha"]
+            return
+
+    def mark(self, local, file_lock):
+        self.pending = (local, file_lock)
+
+    def flush(self):
+        """把有變動的報到紀錄上傳；失敗就留著下次重試"""
+        with self.lock:
+            job, self.pending = self.pending, None
+            if not job:
+                return
+            try:
+                with job[1]:  # 讀檔時不讓別人同時寫入
+                    with open(job[0], "rb") as f:
+                        data = f.read()
+                self.upload(self.RECORDS, data, f"報到紀錄 {core.tw_now():%m/%d %H:%M:%S}")
+                self.ok, self.status = True, f"已存檔 {core.tw_now():%m/%d %H:%M:%S}"
+            except Exception as e:
+                self.pending = self.pending or job
+                self.ok, self.status = False, f"存檔失敗，稍後自動重試（{e}）"
+
+    def loop(self):
+        while True:
+            time.sleep(self.INTERVAL)
+            self.flush()
+
+
+def secret(key):
+    """讀 Streamlit Secrets（雲端設定，不在 GitHub）；沒有就回空字串"""
+    try:
+        return str(st.secrets.get(key, "")).strip()
+    except Exception:  # 沒有 secrets 檔
+        return ""
+
+
+def records_path(cfg):
+    return os.path.join(cfg["shared_dir"], "報到紀錄", "網頁版報到紀錄.csv")
+
+
+@st.cache_resource
+def remote():
+    """程式啟動時只建立一次：從 repo 取回紀錄與名單，並啟動背景存檔。下載失敗就讓程式啟動失敗，
+    避免以空白紀錄開始、之後把雲端舊資料蓋掉"""
+    token, repo = secret("github_token"), secret("data_repo")
+    if not (token and repo):
+        return None
+    cfg = core.load_config()
+    rs = RemoteStore(token, repo)
+    rs.download(rs.RECORDS, records_path(cfg))
+    rs.download(rs.ROSTER, cfg["roster"])
+    threading.Thread(target=rs.loop, daemon=True).start()
+    return rs
+
+
 # ---------------------------------------------------------------- 伺服器端共用狀態
 class WebStore:
     """所有區共用的報到紀錄（記憶體＋CSV），用 lock 確保去重判斷與寫入不會交錯"""
 
-    def __init__(self, path):
+    def __init__(self, path, rs=None):
         self.path = path
+        self.rs = rs  # 雲端存檔（可為 None）
         os.makedirs(os.path.dirname(path), exist_ok=True)
         self.lock = threading.Lock()
         self.records = core.LogStore._read(path)        # 重開程式時從 CSV 還原
@@ -38,6 +146,11 @@ class WebStore:
         core.LogStore._append(self.path, [rec])  # 先寫檔成功才算數
         self.records.append(rec)
         self.seen.add((rec["工號"], rec["報到區域"]))
+        self.sync()
+
+    def sync(self):
+        if self.rs:
+            self.rs.mark(self.path, self.lock)
 
     def checkin(self, person, site, raw):
         """回傳 (是否新報到, 該人的最早紀錄)"""
@@ -58,12 +171,13 @@ class WebStore:
 @st.cache_resource
 def server():
     """整個 Streamlit 程式只建立一次，所有瀏覽器共用"""
+    rs = remote()  # 先從雲端取回紀錄與名單
     cfg = core.load_config()
     # 找不到正式名單（例如 Streamlit Cloud，名單不放 GitHub）→ 用假資料範例進入測試模式
     sample = os.path.join(core.BASE_DIR, "員工名單_範例.xlsx")
     cfg["test_mode"] = not os.path.exists(cfg["roster"]) and os.path.exists(sample)
     roster = core.Roster(sample if cfg["test_mode"] else cfg["roster"])
-    store = WebStore(os.path.join(cfg["shared_dir"], "報到紀錄", "網頁版報到紀錄.csv"))
+    store = WebStore(records_path(cfg), rs)
     return cfg, roster, store
 
 
@@ -179,11 +293,7 @@ def manual_entry(site, cfg, store):
 
 def get_admin_pw(cfg):
     """管理密碼：優先用 Streamlit Secrets（雲端，不在 GitHub），其次 config.ini（VM）"""
-    try:
-        pw = str(st.secrets.get("admin_password", "")).strip()
-    except Exception:  # 沒有 secrets 檔
-        pw = ""
-    return pw or cfg["admin_pw"]
+    return secret("admin_password") or cfg["admin_pw"]
 
 
 def stamp():
@@ -234,6 +344,13 @@ def confirm_upload(cfg, roster, pw):
             base, ext = os.path.splitext(cfg["roster"])
             os.replace(cfg["roster"], f"{base}_替換前備份_{stamp()}{ext}")
         os.replace(u["tmp"], cfg["roster"])
+        rs = remote()
+        if rs:
+            try:
+                with open(cfg["roster"], "rb") as f:
+                    rs.upload(rs.ROSTER, f.read(), f"替換員工名單（{u['n']} 人）")
+            except Exception as e:
+                st.session_state["admin_err"] = f"名單已套用，但雲端存檔失敗，重啟後會還原成舊名單：{e}"
         st.session_state.pop("upload", None)
         st.session_state.pop("upload_pw", None)
         server.clear()  # 重建共用狀態，改用新名單；已報到紀錄從 CSV 還原
@@ -259,7 +376,7 @@ def _close_clear():
 def confirm_clear(store, pw):
     st.error(f"清除後，所有區域的報到紀錄都會消失（目前 {len(store.first)} 人、{len(store.records)} 筆），"
              "畫面統計和匯出的 Excel 都會從 0 開始，網頁上無法復原。\n\n"
-             "舊紀錄會在 VM 另存一份「清除前備份」檔，需要時只能由管理員到 VM 取回。")
+             "舊紀錄會另存一份「清除前備份」，雲端存檔的歷史版本也會保留，需要時由管理員取回。")
     pw2 = st.text_input("請再次輸入管理密碼以確認清除", type="password", key="clear_pw")
     c1, c2 = st.columns(2)
     if c2.button("取消", width="stretch"):
@@ -272,9 +389,11 @@ def confirm_clear(store, pw):
         with store.lock:
             if os.path.exists(store.path):
                 os.replace(store.path, store.path.replace(".csv", f"_清除前備份_{stamp()}.csv"))
+            core.LogStore._append(store.path, [])  # 只有表頭的新檔
             store.records.clear()
             store.first.clear()
             store.seen.clear()
+        store.sync()
         _close_clear()
         st.session_state["admin_msg"] = "報到紀錄已清除（舊紀錄已另存備份檔）"
         st.rerun()
@@ -293,6 +412,11 @@ def admin_panel(cfg, roster, store):
             return
         if "admin_msg" in st.session_state:
             st.success(st.session_state.pop("admin_msg"))
+        if "admin_err" in st.session_state:
+            st.error(st.session_state.pop("admin_err"))
+        rs = remote()
+        st.caption(f"雲端存檔（{rs.repo}）：{rs.status}" if rs else
+                   "未設定雲端存檔：資料只存在本機，Streamlit Cloud 休眠或重啟後會清空")
         wb, n = core.build_workbook(store.records, roster, cfg["cutoff"], cfg["sites"])
         buf = io.BytesIO()
         wb.save(buf)
@@ -321,7 +445,10 @@ def main():
     if cfg["test_mode"]:
         st.warning("測試模式：找不到正式員工名單，目前使用「員工名單_範例.xlsx」假資料"
                    "（卡號 0012345678～0012345681 或工號 A0001～A0004）。"
-                   "可在頁面下方「管理」上傳正式名單；雲端環境重啟後名單與報到紀錄都會清空，需重新上傳。")
+                   "可在頁面下方「管理」上傳正式名單。")
+    rs = remote()
+    if rs and not rs.ok:
+        st.error("雲端存檔暫時失敗，系統會自動重試；報到可照常進行。若持續出現請通知管理員。")
 
     site = st.query_params.get("site")
     if site not in cfg["sites"]:
