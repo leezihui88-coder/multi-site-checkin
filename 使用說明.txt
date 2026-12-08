@@ -39,7 +39,7 @@ requirements.txt    Python 套件清單
 匯出時列在「名單＋報到結果」最後，另有「新人手動登記」工作表
 
 【匯出】
-任一區網頁下方「管理」→ 輸入管理密碼 → 下載 Excel
+任一區網頁下方「管理」→ 輸入管理密碼（download_password）→ 下載 Excel
 內含：名單＋報到結果（原名單欄位＋報到狀態，第一頁）、報到名單、各區統計、
       跨區重複名單、新人手動登記、未報到名單
 
@@ -54,19 +54,19 @@ Manage app → Settings → Secrets 加入：
   data_repo = "leezihui88-coder/checkin-data"
 管理區會顯示「雲端存檔：已存檔 時間」；每次存檔都留在 repo 歷史，可取回任一時間點的版本。
 
-【管理密碼】（必填，未設定時管理功能鎖定）
-VM：config.ini 的「管理密碼」
-Streamlit Cloud：Manage app → Settings → Secrets 填 admin_password = "密碼"
-  （config.ini 在 GitHub 公開，雲端密碼不可填在 config.ini）
+【密碼】（填在 Streamlit Secrets，不可寫進 config.ini；config.ini 在 GitHub 公開）
+download_password = "..."   進入管理頁面、下載 Excel（給各區同仁）
+admin_password = "..."      清除報到紀錄、替換名單時，跳窗要再輸入的管理員密碼
+VM 版沒有 Secrets 時，用 config.ini 的「管理密碼」，兩種用途共用
 
 【更新名單】
-方法 1：網頁「管理」→ 上傳員工名單 Excel → 套用 → 跳出提醒視窗，再輸入一次管理密碼才替換
+方法 1：網頁「管理」→ 上傳員工名單 Excel → 套用 → 跳出提醒視窗，輸入管理員密碼（admin_password）才替換
         （格式不對會擋下；舊名單另存為「替換前備份」檔）
 方法 2：直接覆蓋 VM 上的 員工名單.xlsx，再按「重新載入員工名單」
 已報到紀錄不受影響。Streamlit Cloud 重啟後上傳的名單會消失，需重新上傳。
 
 【測試後清除紀錄】
-「管理」→ 清除報到紀錄 → 跳出提醒視窗，再輸入一次管理密碼才清除
+「管理」→ 清除報到紀錄 → 跳出提醒視窗，輸入管理員密碼（admin_password）才清除
 （舊紀錄另存為「清除前備份」檔，不會直接刪除；活動期間 12/9～12/24 請勿使用）
 
 【停止／移除自動啟動】

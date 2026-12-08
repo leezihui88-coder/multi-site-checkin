@@ -292,8 +292,13 @@ def manual_entry(site, cfg, roster, store):
 
 
 def get_admin_pw(cfg):
-    """管理密碼：優先用 Streamlit Secrets（雲端，不在 GitHub），其次 config.ini（VM）"""
+    """管理員密碼（清除紀錄、替換名單用）：優先用 Streamlit Secrets（雲端，不在 GitHub），其次 config.ini（VM）"""
     return secret("admin_password") or cfg["admin_pw"]
+
+
+def get_view_pw(cfg):
+    """進入管理頁面＋下載 Excel 的密碼（給各區同仁）；沒設定就只能用管理員密碼"""
+    return secret("download_password") or get_admin_pw(cfg)
 
 
 def stamp():
@@ -331,7 +336,7 @@ def confirm_upload(cfg, roster, pw):
     st.warning(f"將用「{u['name']}」（{u['n']} 人）取代目前名單（{len(roster.people)} 人）。\n\n"
                "已報到紀錄不受影響；但不在新名單內的人，之後刷卡會顯示查無資料。\n\n"
                "目前的名單會在伺服器另存一份「替換前備份」。")
-    pw2 = st.text_input("請再次輸入管理密碼以確認替換", type="password", key="upload_pw")
+    pw2 = st.text_input("請輸入管理員密碼（清除／替換用）以確認替換", type="password", key="upload_pw")
     c1, c2 = st.columns(2)
     if c2.button("取消", width="stretch"):
         _close_upload()
@@ -377,7 +382,7 @@ def confirm_clear(store, pw):
     st.error(f"清除後，所有區域的報到紀錄都會消失（目前 {len(store.first)} 人、{len(store.records)} 筆），"
              "畫面統計和匯出的 Excel 都會從 0 開始，網頁上無法復原。\n\n"
              "舊紀錄會另存一份「清除前備份」，雲端存檔的歷史版本也會保留，需要時由管理員取回。")
-    pw2 = st.text_input("請再次輸入管理密碼以確認清除", type="password", key="clear_pw")
+    pw2 = st.text_input("請輸入管理員密碼（清除／替換用）以確認清除", type="password", key="clear_pw")
     c1, c2 = st.columns(2)
     if c2.button("取消", width="stretch"):
         _close_clear()
@@ -401,13 +406,13 @@ def confirm_clear(store, pw):
 
 def admin_panel(cfg, roster, store):
     with st.expander("管理：匯出報到名單 / 上傳名單 / 清除紀錄"):
-        pw = get_admin_pw(cfg)
+        pw = get_admin_pw(cfg)  # 清除、替換用
         if not pw:
             st.warning("尚未設定管理密碼，管理功能已鎖定。\n\n"
                        "Streamlit Cloud：Manage app → Settings → Secrets 填入 `admin_password = \"你的密碼\"`\n\n"
                        "VM：在 config.ini 的「管理密碼」填入密碼")
             return
-        if st.text_input("管理密碼", type="password") != pw:
+        if st.text_input("管理密碼", type="password") not in (get_view_pw(cfg), pw):
             st.caption("輸入管理密碼後才可使用")
             return
         if "admin_msg" in st.session_state:
