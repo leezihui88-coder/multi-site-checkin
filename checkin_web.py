@@ -26,7 +26,7 @@ import streamlit as st
 import checkin as core
 
 INPUT_LABEL = "刷卡或輸入工號"
-APP_VERSION = "1208-6"  # 用來確認雲端已更新到哪一版
+APP_VERSION = "1208-7"  # 用來確認雲端已更新到哪一版
 st.set_page_config(page_title="刷卡報到", page_icon="✅", layout="wide")
 
 
@@ -170,7 +170,7 @@ class WebStore:
         self.records = core.LogStore._read(path)        # 重開程式時從 CSV 還原
         self.first = core.first_checkins(self.records)  # 工號 → 最早一筆
         self.seen = {(r["工號"], r["報到區域"]) for r in self.records}  # 已寫過的 (工號, 區域)
-        self.epoch = 0  # 每清除一次 +1，各瀏覽器據此清空「本台最近刷卡」
+        self.epoch = 0  # 每清除一次 +1，各瀏覽器據此清空結果訊息
 
     def _write(self, rec):
         core.LogStore._append(self.path, [rec])  # 先寫檔成功才算數
@@ -196,6 +196,45 @@ class WebStore:
             self._write(rec)
             self.first[emp] = rec
             return True, rec
+
+
+# ---------------------------------------------------------------- 各區最近刷卡（存在伺服器，依區域分開）
+HIST_MAX = 30
+HIST_FMT = "%m/%d %H:%M:%S"
+
+
+def _hist(store):
+    """區域 → 最近刷卡清單（新的在前）。存在伺服器端，瀏覽器重新整理或報到電腦隔天重開機都還在；
+    伺服器重啟時從報到紀錄 CSV 重建（只還原有寫進紀錄的報到，查無資料等錯誤不會還原）。
+    用模組函式而非 WebStore 方法：雲端更新程式時快取裡可能還是舊版物件"""
+    h = getattr(store, "hist", None)
+    if h is None:
+        h = {}
+        for r in sorted(store.records, key=lambda r: core.parse_time(r["報到時間"])):
+            first = store.first.get(r["工號"])
+            if first is None or first is r:
+                result = "報到成功"
+            else:
+                result = f"已於 {first['報到時間'][5:16]} 在「{first['報到區域']}」報到"
+            h.setdefault(r["報到區域"], []).insert(0, {
+                "時間": core.parse_time(r["報到時間"]).strftime(HIST_FMT),
+                "工號": r["工號"], "姓名": r["姓名"], "結果": result})
+        for rows in h.values():
+            del rows[HIST_MAX:]
+        store.hist = h
+    return h
+
+
+def recent_rows(store, site):
+    with store.lock:
+        return list(_hist(store).get(site, []))
+
+
+def add_recent(store, site, row):
+    with store.lock:
+        rows = _hist(store).setdefault(site, [])
+        rows.insert(0, row)
+        del rows[HIST_MAX:]
 
 
 @st.cache_resource
@@ -268,14 +307,12 @@ def pick_site(cfg):
             st.rerun()
 
 
-def show_result(msg, kind, result, emp, name):
-    """結果放進 session_state 給畫面顯示、播提示音、加進本台最近刷卡"""
+def show_result(store, site, msg, kind, result, emp, name):
+    """結果放進 session_state 給畫面顯示、播提示音；加進伺服器端「本區最近刷卡」"""
     now = core.tw_now()
     st.session_state["msg"] = (msg, kind)
     st.session_state["beep"] = ("ok" if kind == "ok" else "ng", now.timestamp())
-    st.session_state.setdefault("history", []).insert(0, {
-        "時間": now.strftime("%H:%M:%S"), "工號": emp, "姓名": name, "結果": result})
-    del st.session_state["history"][30:]
+    add_recent(store, site, {"時間": now.strftime(HIST_FMT), "工號": emp, "姓名": name, "結果": result})
 
 
 def closed(cfg):
@@ -285,14 +322,14 @@ def closed(cfg):
 def do_checkin(p, site, raw, cfg, store):
     """報到一人（名單內或新人）；截止後一律不收"""
     if closed(cfg):
-        return show_result(f"報到已於 {cfg['cutoff']:%m/%d %H:%M} 截止", "err", "已截止", p["工號"], p["姓名"])
+        return show_result(store, site, f"報到已於 {cfg['cutoff']:%m/%d %H:%M} 截止", "err", "已截止", p["工號"], p["姓名"])
     new, rec = store.checkin(p, site, raw)
     who = p["姓名"] or f"工號 {p['工號']}"  # 新人手動登記沒有姓名
     if new:
-        show_result(f"{who}　報到成功", "ok", "報到成功", p["工號"], p["姓名"])
+        show_result(store, site, f"{who}　報到成功", "ok", "報到成功", p["工號"], p["姓名"])
     else:
         result = f"已於 {rec['報到時間'][5:16]} 在「{rec['報到區域']}」報到"
-        show_result(f"{who}　{result}", "warn", result, p["工號"], p["姓名"])
+        show_result(store, site, f"{who}　{result}", "warn", result, p["工號"], p["姓名"])
 
 
 def handle_scan(raw, site, cfg, roster, store):
@@ -302,7 +339,7 @@ def handle_scan(raw, site, cfg, roster, store):
         return
     p = roster.lookup(raw)
     if not p:
-        return show_result(f"查無此卡號／工號：{raw}（新人請用下方「手動登記」）", "err", "查無資料", raw, "")
+        return show_result(store, site, f"查無此卡號／工號：{raw}（新人請用下方「手動登記」）", "err", "查無資料", raw, "")
     do_checkin(p, site, raw, cfg, store)
 
 
@@ -428,6 +465,7 @@ def confirm_clear(store, pw):
             store.records.clear()
             store.first.clear()
             store.seen.clear()
+            store.hist = {}  # 各區最近刷卡也清空
             store.epoch = getattr(store, "epoch", 0) + 1
         store.sync()
         _close_clear()
@@ -488,9 +526,8 @@ def main():
         st.error("雲端存檔暫時失敗，系統會自動重試；報到可照常進行。若持續出現請通知管理員。")
 
     epoch = getattr(store, "epoch", 0)  # 雲端更新程式時，快取裡可能還是舊版物件
-    if st.session_state.get("epoch") != epoch:  # 紀錄被清除過 → 本台畫面也清空
+    if st.session_state.get("epoch") != epoch:  # 紀錄被清除過 → 本台結果訊息也清空
         st.session_state["epoch"] = epoch
-        st.session_state.pop("history", None)
         st.session_state.pop("msg", None)
 
     site = st.query_params.get("site")
@@ -525,8 +562,8 @@ def main():
     c2.metric("全區已報到", len(valid))
     c3.metric("名單人數", len(roster.people))
 
-    st.markdown("##### 本台最近刷卡")
-    hist = st.session_state.get("history", [])
+    st.markdown(f"##### {site} 最近刷卡")
+    hist = recent_rows(store, site)
     if hist:
         st.dataframe(pd.DataFrame(hist), hide_index=True, width="stretch")
     else:
