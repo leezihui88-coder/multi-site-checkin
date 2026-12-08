@@ -90,12 +90,14 @@ class Roster:
         self.warnings = []
         rows = self._read_rows(path)
         hdr_idx, cols = self._find_header(rows)
+        self.header = [str(c or "").strip() for c in rows[hdr_idx]]  # 原名單表頭（匯出時照原樣輸出）
         for r_no, row in enumerate(rows[hdr_idx + 1:], start=hdr_idx + 2):
             get = lambda key: row[cols[key]] if cols.get(key) is not None and cols[key] < len(row) else ""
             emp = norm_id(get("工號"))
             if not emp:
                 continue
-            p = {"工號": emp, "姓名": str(get("姓名") or "").strip(), "卡號": norm_card(get("卡號"))}
+            p = {"工號": emp, "姓名": str(get("姓名") or "").strip(), "卡號": norm_card(get("卡號")),
+                 "_row": [self._cell(c) for c in row[:len(self.header)]]}  # 原名單整列
             if emp in self.by_id:
                 self.warnings.append(f"第 {r_no} 列工號 {emp} 重複，只取第一筆")
                 continue
@@ -106,6 +108,11 @@ class Roster:
                     self.warnings.append(f"第 {r_no} 列卡號 {p['卡號']} 與 {self.by_card[p['卡號']]['工號']} 重複")
                 else:
                     self.by_card[p["卡號"]] = p
+
+    @staticmethod
+    def _cell(v):
+        """原名單儲存格照原樣輸出；舊版 .xls 的整數會讀成 1234.0，轉回 1234"""
+        return int(v) if isinstance(v, float) and v.is_integer() else v
 
     @staticmethod
     def _sheets(path):
@@ -291,8 +298,21 @@ def export_excel(records, roster, cutoff, sites, out_dir):
 
 def build_workbook(records, roster, cutoff, sites):
     """截止時間前的報到名單（每人最早一筆）＋各區統計＋未報到名單 → (Workbook, 人數)"""
-    valid = [r for r in records if parse_time(r["報到時間"]) < cutoff]
-    first = sorted(first_checkins(valid).values(), key=lambda r: r["報到時間"])
+    valid = sorted((r for r in records if parse_time(r["報到時間"]) < cutoff),
+                   key=lambda r: parse_time(r["報到時間"]))
+    first_map = first_checkins(valid)
+    first = sorted(first_map.values(), key=lambda r: r["報到時間"])
+
+    # 跨區重複：同一人在最早報到區域以外也有刷卡 → {工號: "八德 12/24 10:05、..."}
+    others = {}
+    for r in valid:
+        emp = norm_id(r["工號"])
+        if r["報到區域"] != first_map[emp]["報到區域"]:
+            others.setdefault(emp, {}).setdefault(r["報到區域"], r["報到時間"])  # 每區只留最早一次
+    dup = {emp: "、".join(f"{s} {t[5:16].replace('-', '/')}" for s, t in d.items())
+           for emp, d in others.items()}
+    dup_fill = PatternFill("solid", fgColor="FFF2CC")
+    name_of = lambda r: (roster.by_id.get(norm_id(r["工號"])) or {}).get("姓名") or r["姓名"]
 
     wb = Workbook()
     head_font = Font(bold=True, color="FFFFFF")
@@ -310,10 +330,16 @@ def build_workbook(records, roster, cutoff, sites):
 
     ws = wb.active
     ws.title = "報到名單"
-    sheet(ws, ["序號", "姓名", "工號", "報到區域", "報到時間"],
-          [[i, (roster.by_id.get(norm_id(r["工號"])) or {}).get("姓名") or r["姓名"],
-            r["工號"], r["報到區域"], r["報到時間"]] for i, r in enumerate(first, 1)],
-          [8, 14, 14, 14, 22])
+    sheet(ws, ["序號", "姓名", "工號", "報到區域", "報到時間", "跨區重複"],
+          [[i, name_of(r), r["工號"], r["報到區域"], r["報到時間"],
+            ("是：" + dup[norm_id(r["工號"])]) if norm_id(r["工號"]) in dup else ""]
+           for i, r in enumerate(first, 1)],
+          [8, 14, 14, 14, 22, 40])
+    for row in ws.iter_rows(min_row=2):  # 跨區重複的整列標黃
+        if row[5].value:
+            for c in row:
+                c.fill = dup_fill
+    ws.auto_filter.ref = ws.dimensions  # 可直接篩選「跨區重複」欄
 
     count = {s: 0 for s in sites}
     for r in first:
@@ -321,9 +347,37 @@ def build_workbook(records, roster, cutoff, sites):
     sheet(wb.create_sheet("各區統計"), ["報到區域", "人數"],
           [[s, n] for s, n in count.items()] + [["合計", len(first)]], [14, 10])
 
+    sheet(wb.create_sheet("跨區重複名單"), ["姓名", "工號", "首次報到區域", "首次報到時間", "其他區刷卡"],
+          [[name_of(r), r["工號"], r["報到區域"], r["報到時間"], dup[norm_id(r["工號"])]]
+           for r in first if norm_id(r["工號"]) in dup],
+          [14, 14, 14, 22, 40])
+
     done = {norm_id(r["工號"]) for r in first}
     sheet(wb.create_sheet("未報到名單"), ["姓名", "工號"],
           [[p["姓名"], p["工號"]] for p in roster.people if p["工號"] not in done], [14, 14])
+
+    # 原名單＋報到結果：照原名單欄位與順序，後面加報到欄位；放第一頁，打開 Excel 就看到
+    ws = wb.create_sheet("名單＋報到結果", 0)
+    hdr = getattr(roster, "header", None) or ["工號", "姓名"]
+    by_emp = {norm_id(r["工號"]): r for r in first}
+    rows = []
+    for p in roster.people:
+        r = by_emp.get(p["工號"])
+        base = p.get("_row") or [p["工號"], p["姓名"]]
+        base = base + [""] * (len(hdr) - len(base))
+        rows.append(base + (["已報到", r["報到區域"], r["報到時間"], dup.get(p["工號"], "")] if r
+                            else ["未報到", "", "", ""]))
+    sheet(ws, hdr + ["報到狀態", "報到區域", "報到時間", "跨區重複"], rows,
+          [14] * len(hdr) + [10, 12, 20, 36])
+    done_fill = PatternFill("solid", fgColor="E2EFDA")
+    n = len(hdr)
+    for row in ws.iter_rows(min_row=2):
+        fill = dup_fill if row[n + 3].value else done_fill if row[n].value == "已報到" else None
+        if fill:
+            for c in row:
+                c.fill = fill
+    ws.auto_filter.ref = ws.dimensions
+    wb.active = 0
     return wb, len(first)
 
 

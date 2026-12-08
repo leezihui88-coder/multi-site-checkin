@@ -32,17 +32,26 @@ class WebStore:
         self.lock = threading.Lock()
         self.records = core.LogStore._read(path)        # 重開程式時從 CSV 還原
         self.first = core.first_checkins(self.records)  # 工號 → 最早一筆
+        self.seen = {(r["工號"], r["報到區域"]) for r in self.records}  # 已寫過的 (工號, 區域)
+
+    def _write(self, rec):
+        core.LogStore._append(self.path, [rec])  # 先寫檔成功才算數
+        self.records.append(rec)
+        self.seen.add((rec["工號"], rec["報到區域"]))
 
     def checkin(self, person, site, raw):
         """回傳 (是否新報到, 該人的最早紀錄)"""
         with self.lock:
-            if person["工號"] in self.first:
-                return False, self.first[person["工號"]]
-            rec = {"報到時間": dt.datetime.now().strftime(core.TIME_FMT), "工號": person["工號"],
+            emp = person["工號"]
+            rec = {"報到時間": dt.datetime.now().strftime(core.TIME_FMT), "工號": emp,
                    "姓名": person["姓名"], "報到區域": site, "輸入內容": raw, "電腦名稱": "web"}
-            core.LogStore._append(self.path, [rec])  # 先寫檔成功才算數
-            self.records.append(rec)
-            self.first[person["工號"]] = rec
+            if emp in self.first:
+                # 已報到：到「別區」再刷才記一筆（匯出時標示跨區重複）；同區重複刷不寫
+                if (emp, site) not in self.seen:
+                    self._write(rec)
+                return False, self.first[emp]
+            self._write(rec)
+            self.first[emp] = rec
             return True, rec
 
 
@@ -96,7 +105,8 @@ function focusScan() {{
   const inp = doc.querySelector('input[aria-label="{INPUT_LABEL}"]');
   const a = doc.activeElement;
   const typing = a && a.tagName === 'INPUT' && a.type === 'password';
-  if (inp && a !== inp && !typing) inp.focus();
+  const dialog = doc.querySelector('[role="dialog"]');  // 跳出視窗開著時不要搶游標
+  if (inp && a !== inp && !typing && !dialog) inp.focus();
 }}
 focusScan();
 if (!window.__scanTimer) window.__scanTimer = setInterval(focusScan, 600);
@@ -169,16 +179,41 @@ def upload_roster(cfg):
     st.rerun()
 
 
-def clear_records(store):
-    """清除報到紀錄（測試結束、正式開始前用）；舊檔改名保留，不直接刪除"""
+def clear_records(store, pw):
+    """清除報到紀錄（測試結束、正式開始前用）：按鈕 → 跳出提醒視窗 → 再次輸入密碼才清除"""
     st.markdown("---")
-    ok = st.checkbox("我確定要清除所有報到紀錄（測試結束、正式開始前使用）")
-    if ok and st.button("清除報到紀錄"):
+    if st.button("清除報到紀錄（測試結束、正式開始前使用）"):
+        st.session_state["clear_open"] = True
+    if st.session_state.get("clear_open"):
+        confirm_clear(store, pw)
+
+
+def _close_clear():
+    st.session_state.pop("clear_open", None)
+    st.session_state.pop("clear_pw", None)  # 不保留已輸入的密碼
+
+
+@st.dialog("⚠ 確認清除所有報到紀錄", on_dismiss=_close_clear)  # 按右上角 X 關閉也會清掉狀態
+def confirm_clear(store, pw):
+    st.error(f"清除後，所有區域的報到紀錄都會消失（目前 {len(store.first)} 人、{len(store.records)} 筆），"
+             "畫面統計和匯出的 Excel 都會從 0 開始，網頁上無法復原。\n\n"
+             "舊紀錄會在 VM 另存一份「清除前備份」檔，需要時只能由管理員到 VM 取回。")
+    pw2 = st.text_input("請再次輸入管理密碼以確認清除", type="password", key="clear_pw")
+    c1, c2 = st.columns(2)
+    if c2.button("取消", width="stretch"):
+        _close_clear()
+        st.rerun()
+    if c1.button("確定清除", type="primary", width="stretch"):
+        if pw2 != pw:
+            st.error("密碼錯誤，未清除任何紀錄")
+            return
         with store.lock:
             if os.path.exists(store.path):
                 os.replace(store.path, store.path.replace(".csv", f"_清除前備份_{dt.datetime.now():%Y%m%d_%H%M%S}.csv"))
             store.records.clear()
             store.first.clear()
+            store.seen.clear()
+        _close_clear()
         st.session_state["admin_msg"] = "報到紀錄已清除（舊紀錄已另存備份檔）"
         st.rerun()
 
@@ -210,7 +245,7 @@ def admin_panel(cfg, roster, store):
         if st.button("重新載入員工名單（直接替換 VM 上的名單檔後按）"):
             server.clear()
             st.rerun()
-        clear_records(store)
+        clear_records(store, pw)
 
 
 # ---------------------------------------------------------------- 主程式
