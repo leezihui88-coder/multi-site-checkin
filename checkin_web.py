@@ -26,7 +26,7 @@ import streamlit as st
 import checkin as core
 
 INPUT_LABEL = "刷卡或輸入工號"
-APP_VERSION = "1208-5"  # 用來確認雲端已更新到哪一版
+APP_VERSION = "1208-6"  # 用來確認雲端已更新到哪一版
 st.set_page_config(page_title="刷卡報到", page_icon="✅", layout="wide")
 
 
@@ -428,7 +428,7 @@ def confirm_clear(store, pw):
             store.records.clear()
             store.first.clear()
             store.seen.clear()
-            store.epoch += 1
+            store.epoch = getattr(store, "epoch", 0) + 1
         store.sync()
         _close_clear()
         st.session_state["admin_msg"] = "報到紀錄已清除（舊紀錄已另存備份檔）"
@@ -487,8 +487,9 @@ def main():
     if rs and not rs.ok:
         st.error("雲端存檔暫時失敗，系統會自動重試；報到可照常進行。若持續出現請通知管理員。")
 
-    if st.session_state.get("epoch") != store.epoch:  # 紀錄被清除過 → 本台畫面也清空
-        st.session_state["epoch"] = store.epoch
+    epoch = getattr(store, "epoch", 0)  # 雲端更新程式時，快取裡可能還是舊版物件
+    if st.session_state.get("epoch") != epoch:  # 紀錄被清除過 → 本台畫面也清空
+        st.session_state["epoch"] = epoch
         st.session_state.pop("history", None)
         st.session_state.pop("msg", None)
 
