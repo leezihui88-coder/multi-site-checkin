@@ -43,7 +43,7 @@ class WebStore:
         """回傳 (是否新報到, 該人的最早紀錄)"""
         with self.lock:
             emp = person["工號"]
-            rec = {"報到時間": dt.datetime.now().strftime(core.TIME_FMT), "工號": emp,
+            rec = {"報到時間": core.tw_now().strftime(core.TIME_FMT), "工號": emp,
                    "姓名": person["姓名"], "報到區域": site, "輸入內容": raw, "電腦名稱": "web"}
             if emp in self.first:
                 # 已報到：到「別區」再刷才記一筆（匯出時標示跨區重複）；同區重複刷不寫
@@ -104,7 +104,7 @@ const doc = window.parent.document;
 function focusScan() {{
   const inp = doc.querySelector('input[aria-label="{INPUT_LABEL}"]');
   const a = doc.activeElement;
-  const typing = a && a.tagName === 'INPUT' && a.type === 'password';
+  const typing = a && a !== inp && (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA');  // 正在別的框打字
   const dialog = doc.querySelector('[role="dialog"]');  // 跳出視窗開著時不要搶游標
   if (inp && a !== inp && !typing && !dialog) inp.focus();
 }}
@@ -124,30 +124,57 @@ def pick_site(cfg):
             st.rerun()
 
 
-def handle_scan(raw, site, cfg, roster, store):
-    """處理一次刷卡，結果放進 session_state 給畫面顯示"""
-    raw = raw.strip()
-    if not raw:
-        return
-    now = dt.datetime.now()
-    p = roster.lookup(raw)
-    if not p:
-        msg, kind, result = f"查無此卡號／工號：{raw}", "err", "查無資料"
-    else:
-        new, rec = store.checkin(p, site, raw)
-        if not new:
-            result = f"已於 {rec['報到時間'][5:16]} 在「{rec['報到區域']}」報到"
-            msg, kind = f"{p['姓名']}　{result}", "warn"
-        elif now >= cfg["cutoff"]:
-            msg, kind, result = f"{p['姓名']}　已記錄（已過截止時間，不列入匯出）", "warn", "逾時報到"
-        else:
-            msg, kind, result = f"{p['姓名']}　報到成功", "ok", "報到成功"
+def show_result(msg, kind, result, emp, name):
+    """結果放進 session_state 給畫面顯示、播提示音、加進本台最近刷卡"""
+    now = core.tw_now()
     st.session_state["msg"] = (msg, kind)
     st.session_state["beep"] = ("ok" if kind == "ok" else "ng", now.timestamp())
     st.session_state.setdefault("history", []).insert(0, {
-        "時間": now.strftime("%H:%M:%S"), "工號": p["工號"] if p else raw,
-        "姓名": p["姓名"] if p else "", "結果": result})
+        "時間": now.strftime("%H:%M:%S"), "工號": emp, "姓名": name, "結果": result})
     del st.session_state["history"][30:]
+
+
+def closed(cfg):
+    return core.tw_now() >= cfg["cutoff"]
+
+
+def do_checkin(p, site, raw, cfg, store):
+    """報到一人（名單內或新人）；截止後一律不收"""
+    if closed(cfg):
+        return show_result(f"報到已於 {cfg['cutoff']:%m/%d %H:%M} 截止", "err", "已截止", p["工號"], p["姓名"])
+    new, rec = store.checkin(p, site, raw)
+    if new:
+        show_result(f"{p['姓名']}　報到成功", "ok", "報到成功", p["工號"], p["姓名"])
+    else:
+        result = f"已於 {rec['報到時間'][5:16]} 在「{rec['報到區域']}」報到"
+        show_result(f"{p['姓名']}　{result}", "warn", result, p["工號"], p["姓名"])
+
+
+def handle_scan(raw, site, cfg, roster, store):
+    """處理一次刷卡"""
+    raw = raw.strip()
+    if not raw:
+        return
+    p = roster.lookup(raw)
+    if not p:
+        return show_result(f"查無此卡號／工號：{raw}", "err", "查無資料", raw, "")
+    do_checkin(p, site, raw, cfg, store)
+
+
+def manual_entry(site, cfg, store):
+    """沒有工號的新人：輸入姓名直接報到（代號為「新人-姓名」，同名重複登記會視為同一人）"""
+    with st.expander("新人（尚無工號）手動登記"):
+        with st.form("manual", clear_on_submit=True, border=False):
+            c1, c2, c3 = st.columns([2, 2, 1], vertical_alignment="bottom")
+            name = c1.text_input("姓名").strip()
+            note = c2.text_input("部門／備註（選填）").strip()
+            if c3.form_submit_button("登記報到", width="stretch"):
+                if not name:
+                    st.error("請輸入姓名")
+                    return
+                p = {"工號": core.norm_id(core.MANUAL_PREFIX + name), "姓名": name}
+                do_checkin(p, site, "手動登記" + (f"：{note}" if note else ""), cfg, store)
+                st.rerun()
 
 
 def get_admin_pw(cfg):
@@ -159,24 +186,59 @@ def get_admin_pw(cfg):
     return pw or cfg["admin_pw"]
 
 
-def upload_roster(cfg):
-    """上傳員工名單：先驗證格式，通過才覆蓋正式名單並重新載入"""
+def stamp():
+    return f"{core.tw_now():%Y%m%d_%H%M%S}"
+
+
+def upload_roster(cfg, roster, pw):
+    """上傳員工名單：先驗證格式 → 跳出提醒視窗 → 再次輸入密碼才替換（舊名單另存備份）"""
     up = st.file_uploader("上傳員工名單 Excel（.xlsx 或 .xls，需有工號、姓名、卡號欄）", type=["xlsx", "xls"])
-    if not up or not st.button("套用此名單", type="primary"):
-        return
-    tmp = os.path.join(os.path.dirname(cfg["roster"]), "_upload_tmp.xlsx")
-    with open(tmp, "wb") as f:
-        f.write(up.getvalue())
-    try:
-        n = len(core.Roster(tmp).people)
-    except Exception as e:
-        os.remove(tmp)
-        st.error(f"名單格式有誤，未套用：{e}")
-        return
-    os.replace(tmp, cfg["roster"])
-    server.clear()  # 重建共用狀態，改用新名單；已報到紀錄從 CSV 還原
-    st.session_state["admin_msg"] = f"已套用新名單，共 {n} 人"
-    st.rerun()
+    if up and st.button("套用此名單", type="primary"):
+        tmp = os.path.join(os.path.dirname(cfg["roster"]), f"_upload_tmp_{stamp()}.xlsx")
+        with open(tmp, "wb") as f:
+            f.write(up.getvalue())
+        try:
+            n = len(core.Roster(tmp).people)
+        except Exception as e:
+            os.remove(tmp)
+            st.error(f"名單格式有誤，未套用：{e}")
+            return
+        st.session_state["upload"] = {"tmp": tmp, "n": n, "name": up.name}
+    if "upload" in st.session_state:
+        confirm_upload(cfg, roster, pw)
+
+
+def _close_upload():
+    u = st.session_state.pop("upload", None)
+    st.session_state.pop("upload_pw", None)
+    if u and os.path.exists(u["tmp"]):
+        os.remove(u["tmp"])  # 取消時刪掉暫存檔
+
+
+@st.dialog("⚠ 確認替換員工名單", on_dismiss=_close_upload)
+def confirm_upload(cfg, roster, pw):
+    u = st.session_state["upload"]
+    st.warning(f"將用「{u['name']}」（{u['n']} 人）取代目前名單（{len(roster.people)} 人）。\n\n"
+               "已報到紀錄不受影響；但不在新名單內的人，之後刷卡會顯示查無資料。\n\n"
+               "目前的名單會在伺服器另存一份「替換前備份」。")
+    pw2 = st.text_input("請再次輸入管理密碼以確認替換", type="password", key="upload_pw")
+    c1, c2 = st.columns(2)
+    if c2.button("取消", width="stretch"):
+        _close_upload()
+        st.rerun()
+    if c1.button("確定替換", type="primary", width="stretch"):
+        if pw2 != pw:
+            st.error("密碼錯誤，名單未替換")
+            return
+        if os.path.exists(cfg["roster"]):
+            base, ext = os.path.splitext(cfg["roster"])
+            os.replace(cfg["roster"], f"{base}_替換前備份_{stamp()}{ext}")
+        os.replace(u["tmp"], cfg["roster"])
+        st.session_state.pop("upload", None)
+        st.session_state.pop("upload_pw", None)
+        server.clear()  # 重建共用狀態，改用新名單；已報到紀錄從 CSV 還原
+        st.session_state["admin_msg"] = f"已套用新名單，共 {u['n']} 人（舊名單已另存備份）"
+        st.rerun()
 
 
 def clear_records(store, pw):
@@ -209,7 +271,7 @@ def confirm_clear(store, pw):
             return
         with store.lock:
             if os.path.exists(store.path):
-                os.replace(store.path, store.path.replace(".csv", f"_清除前備份_{dt.datetime.now():%Y%m%d_%H%M%S}.csv"))
+                os.replace(store.path, store.path.replace(".csv", f"_清除前備份_{stamp()}.csv"))
             store.records.clear()
             store.first.clear()
             store.seen.clear()
@@ -235,13 +297,13 @@ def admin_panel(cfg, roster, store):
         buf = io.BytesIO()
         wb.save(buf)
         st.download_button(f"下載報到名單 Excel（截止 {cfg['cutoff']:%m/%d %H:%M} 前，共 {n} 人）",
-                           buf.getvalue(), f"報到名單_{dt.datetime.now():%Y%m%d_%H%M}.xlsx",
+                           buf.getvalue(), f"報到名單_{core.tw_now():%Y%m%d_%H%M}.xlsx",
                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
         st.caption(f"目前名單 {len(roster.people)} 人" + ("（測試用範例名單）" if cfg["test_mode"] else ""))
         if roster.warnings:
             st.warning("名單提醒：\n\n" + "\n\n".join(roster.warnings))
         st.markdown("---")
-        upload_roster(cfg)
+        upload_roster(cfg, roster, pw)
         if st.button("重新載入員工名單（直接替換 VM 上的名單檔後按）"):
             server.clear()
             st.rerun()
@@ -274,13 +336,17 @@ def main():
         st.rerun()
     st.caption(f"截止時間：{cfg['cutoff']:%Y/%m/%d %H:%M}　刷卡或輸入工號後按 Enter")
 
-    with st.form("scan", clear_on_submit=True, border=False):
-        raw = st.text_input(INPUT_LABEL, label_visibility="collapsed", placeholder="請刷卡")
-        if st.form_submit_button("送出"):
-            handle_scan(raw, site, cfg, roster, store)
-
-    msg, kind = st.session_state.get("msg", ("請刷卡", "idle"))
-    st.markdown(f'<div class="result {kind}">{html.escape(msg)}</div>', unsafe_allow_html=True)
+    if closed(cfg):  # 截止後全區鎖定，不再收刷卡
+        st.markdown(f'<div class="result err">報到已於 {cfg["cutoff"]:%m/%d %H:%M} 截止</div>',
+                    unsafe_allow_html=True)
+    else:
+        with st.form("scan", clear_on_submit=True, border=False):
+            raw = st.text_input(INPUT_LABEL, label_visibility="collapsed", placeholder="請刷卡")
+            if st.form_submit_button("送出"):
+                handle_scan(raw, site, cfg, roster, store)
+        msg, kind = st.session_state.get("msg", ("請刷卡", "idle"))
+        st.markdown(f'<div class="result {kind}">{html.escape(msg)}</div>', unsafe_allow_html=True)
+        manual_entry(site, cfg, store)
 
     # 統計只算截止前的報到
     valid = [r for r in store.first.values() if core.parse_time(r["報到時間"]) < cfg["cutoff"]]

@@ -30,6 +30,8 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(BASE_DIR, "config.ini")
 LOG_FIELDS = ["報到時間", "工號", "姓名", "報到區域", "輸入內容", "電腦名稱"]
 TIME_FMT = "%Y-%m-%d %H:%M:%S"
+TW = dt.timezone(dt.timedelta(hours=8))  # 台灣時間（雲端主機多為 UTC，不能用主機時間）
+MANUAL_PREFIX = "新人-"                  # 無工號新人手動登記時的代號開頭
 REFRESH_MS = 15000  # 每 15 秒更新統計並嘗試補同步
 
 
@@ -48,6 +50,11 @@ def norm_id(v):
     if s.endswith(".0"):
         s = s[:-2]
     return s
+
+
+def tw_now():
+    """目前台灣時間（不帶時區，與紀錄格式一致）"""
+    return dt.datetime.now(TW).replace(tzinfo=None)
 
 
 def parse_time(s):
@@ -90,6 +97,7 @@ class Roster:
         self.warnings = []
         rows = self._read_rows(path)
         hdr_idx, cols = self._find_header(rows)
+        self.cols = cols  # {欄名: 欄索引}，匯出新人列時用來放工號、姓名
         self.header = [str(c or "").strip() for c in rows[hdr_idx]]  # 原名單表頭（匯出時照原樣輸出）
         for r_no, row in enumerate(rows[hdr_idx + 1:], start=hdr_idx + 2):
             get = lambda key: row[cols[key]] if cols.get(key) is not None and cols[key] < len(row) else ""
@@ -291,7 +299,7 @@ def export_excel(records, roster, cutoff, sites, out_dir):
     """存成 Excel 檔（桌面版用）"""
     wb, n = build_workbook(records, roster, cutoff, sites)
     os.makedirs(out_dir, exist_ok=True)
-    path = os.path.join(out_dir, f"報到名單_{dt.datetime.now():%Y%m%d_%H%M%S}.xlsx")
+    path = os.path.join(out_dir, f"報到名單_{tw_now():%Y%m%d_%H%M%S}.xlsx")
     wb.save(path)
     return path, n
 
@@ -344,13 +352,24 @@ def build_workbook(records, roster, cutoff, sites):
     count = {s: 0 for s in sites}
     for r in first:
         count[r["報到區域"]] = count.get(r["報到區域"], 0) + 1
-    sheet(wb.create_sheet("各區統計"), ["報到區域", "人數"],
-          [[s, n] for s, n in count.items()] + [["合計", len(first)]], [14, 10])
+    again = {}  # 已在別區報到、又到這區刷卡的人數
+    for d in others.values():
+        for s in d:
+            again[s] = again.get(s, 0) + 1
+    sheet(wb.create_sheet("各區統計"), ["報到區域", "報到人數", "其他區已報到、又來此區刷卡"],
+          [[s, n, again.get(s, 0)] for s, n in count.items()]
+          + [["合計", len(first), sum(again.values())]], [14, 10, 26])
 
     sheet(wb.create_sheet("跨區重複名單"), ["姓名", "工號", "首次報到區域", "首次報到時間", "其他區刷卡"],
           [[name_of(r), r["工號"], r["報到區域"], r["報到時間"], dup[norm_id(r["工號"])]]
            for r in first if norm_id(r["工號"]) in dup],
           [14, 14, 14, 22, 40])
+
+    sheet(wb.create_sheet("新人手動登記"), ["姓名", "代號", "報到區域", "報到時間", "備註"],
+          [[r["姓名"], r["工號"], r["報到區域"], r["報到時間"],
+            str(r.get("輸入內容") or "").replace("手動登記", "").lstrip("：")]
+           for r in first if norm_id(r["工號"]) not in roster.by_id],
+          [14, 18, 14, 22, 30])
 
     done = {norm_id(r["工號"]) for r in first}
     sheet(wb.create_sheet("未報到名單"), ["姓名", "工號"],
@@ -367,12 +386,21 @@ def build_workbook(records, roster, cutoff, sites):
         base = base + [""] * (len(hdr) - len(base))
         rows.append(base + (["已報到", r["報到區域"], r["報到時間"], dup.get(p["工號"], "")] if r
                             else ["未報到", "", "", ""]))
+    # 名單外的人（新人手動登記）接在最後，工號、姓名放到原名單對應欄位
+    cols = getattr(roster, "cols", None) or {"工號": 0, "姓名": 1}
+    for r in first:
+        emp = norm_id(r["工號"])
+        if emp in roster.by_id:
+            continue
+        base = [""] * len(hdr)
+        base[cols["工號"]], base[cols["姓名"]] = r["工號"], r["姓名"]
+        rows.append(base + ["已報到（新人）", r["報到區域"], r["報到時間"], dup.get(emp, "")])
     sheet(ws, hdr + ["報到狀態", "報到區域", "報到時間", "跨區重複"], rows,
           [14] * len(hdr) + [10, 12, 20, 36])
     done_fill = PatternFill("solid", fgColor="E2EFDA")
     n = len(hdr)
     for row in ws.iter_rows(min_row=2):
-        fill = dup_fill if row[n + 3].value else done_fill if row[n].value == "已報到" else None
+        fill = dup_fill if row[n + 3].value else done_fill if str(row[n].value).startswith("已報到") else None
         if fill:
             for c in row:
                 c.fill = fill
@@ -456,7 +484,11 @@ class App:
         self.entry.delete(0, "end")
         if not raw:
             return
-        now = dt.datetime.now()
+        now = tw_now()
+        if now >= self.cfg["cutoff"]:
+            self.show(f"報到已於 {self.cfg['cutoff']:%m/%d %H:%M} 截止", "#C00000")
+            self.root.bell()
+            return
         p = self.roster.lookup(raw)
         if not p:
             self.show(f"查無此卡號／工號：{raw}", "#C00000")
@@ -473,12 +505,8 @@ class App:
         else:
             self.store.add({"報到時間": now.strftime(TIME_FMT), "工號": p["工號"], "姓名": p["姓名"],
                             "報到區域": self.store.site, "輸入內容": raw, "電腦名稱": self.store.host})
-            if now >= self.cfg["cutoff"]:
-                self.show(f"{p['姓名']}　已記錄（已過截止時間，不列入匯出）", "#C55A11")
-                self.log_row(now, p["工號"], p["姓名"], "逾時報到")
-            else:
-                self.show(f"{p['姓名']}　報到成功", "#00A040")
-                self.log_row(now, p["工號"], p["姓名"], "報到成功")
+            self.show(f"{p['姓名']}　報到成功", "#00A040")
+            self.log_row(now, p["工號"], p["姓名"], "報到成功")
         self.refresh(reload=False)
 
     def log_row(self, t, emp, name, result):
